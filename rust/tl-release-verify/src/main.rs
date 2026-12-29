@@ -6,32 +6,20 @@
 //! `make` prints a manifest for the named artifacts.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitCode;
-use tl_release_verify::{hex, parse_manifest, render_manifest, safe_path, Entry, Hasher, Outcome};
-
-fn hash_file(dir: &Path, rel: &str) -> std::io::Result<[u8; 32]> {
-    let mut f = File::open(dir.join(rel))?;
-    let mut h = Hasher::new();
-    let mut buf = vec![0u8; 1 << 16];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish())
-}
+use tl_release_verify::{
+    hash_safe_file, hex, parse_manifest, read_manifest_bounded, render_manifest, safe_path, Entry,
+    Outcome, MAX_ENTRIES,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") if args.len() >= 3 => {
-            let text = match std::fs::read_to_string(&args[1]) {
+            let text = match read_manifest_bounded(Path::new(&args[1])) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("manifest: {e}");
@@ -47,17 +35,38 @@ fn main() -> ExitCode {
             };
             let dir = Path::new(&args[2]);
             let mut present = BTreeMap::new();
-            let names = entries
-                .iter()
-                .map(|e| e.path.clone())
-                .chain(args[3..].iter().cloned());
-            for name in names {
-                if !safe_path(&name) {
+            for entry in &entries {
+                if !safe_path(&entry.path) {
+                    eprintln!("refusing unsafe path {:?}", entry.path);
+                    return ExitCode::from(2);
+                }
+                match hash_safe_file(dir, &entry.path) {
+                    Ok(d) => {
+                        present.insert(entry.path.clone(), d);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!("{}: {e}", entry.path);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            for name in &args[3..] {
+                if !safe_path(name) {
                     eprintln!("refusing unsafe path {name:?}");
                     return ExitCode::from(2);
                 }
-                if let Ok(d) = hash_file(dir, &name) {
-                    present.insert(name, d);
+                if present.contains_key(name) {
+                    continue;
+                }
+                match hash_safe_file(dir, name) {
+                    Ok(d) => {
+                        present.insert(name.clone(), d);
+                    }
+                    Err(e) => {
+                        eprintln!("{name}: {e}");
+                        return ExitCode::from(2);
+                    }
                 }
             }
             let report = tl_release_verify::verify(&entries, &present);
@@ -80,14 +89,23 @@ fn main() -> ExitCode {
             }
         }
         Some("make") if args.len() >= 3 => {
+            if args.len() - 2 > MAX_ENTRIES {
+                eprintln!("too many artifacts (max {MAX_ENTRIES})");
+                return ExitCode::from(2);
+            }
             let dir = Path::new(&args[1]);
             let mut entries = Vec::new();
+            let mut seen = BTreeSet::new();
             for name in &args[2..] {
                 if !safe_path(name) {
                     eprintln!("refusing unsafe path {name:?}");
                     return ExitCode::from(2);
                 }
-                match hash_file(dir, name) {
+                if !seen.insert(name.as_str()) {
+                    eprintln!("duplicate artifact path {name:?}");
+                    return ExitCode::from(2);
+                }
+                match hash_safe_file(dir, name) {
                     Ok(sha256) => entries.push(Entry {
                         path: name.clone(),
                         sha256,
