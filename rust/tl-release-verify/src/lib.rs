@@ -8,11 +8,16 @@
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 pub const MAX_ENTRIES: usize = 1_000;
 pub const MAX_PATH: usize = 255;
+/// Upper bound on manifest file size read from disk (1 MiB; max valid 1,000-entry manifest is ~323 KiB).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestError {
@@ -37,8 +42,39 @@ pub struct Entry {
     pub sha256: [u8; 32],
 }
 
+fn is_windows_reserved_device(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Safe relative path: non-empty `/`-separated segments of `[A-Za-z0-9._ -]`, no
-/// segment `.`/`..`, no leading `/` or `-`, at most 255 bytes.
+/// segment `.`/`..`, no leading `/` or `-`, no trailing `.` or Windows reserved device
+/// names, at most 255 bytes.
 pub fn safe_path(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= MAX_PATH
@@ -47,8 +83,11 @@ pub fn safe_path(p: &str) -> bool {
             !seg.is_empty()
                 && seg != "."
                 && seg != ".."
+                && !seg.starts_with('-')
                 && !seg.starts_with(' ')
                 && !seg.ends_with(' ')
+                && !seg.ends_with('.')
+                && !is_windows_reserved_device(seg)
                 && seg
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
@@ -154,21 +193,130 @@ pub struct Report {
     pub unlisted: Vec<String>,
 }
 
+/// Constant-time 32-byte digest comparison (evaluates all 32 bytes without short-circuiting).
+pub fn ct_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Read a manifest file with a hard upper bound (`MAX_MANIFEST_BYTES`) and regular-file check.
+pub fn read_manifest_bounded(path: &Path) -> io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manifest path is not a regular file",
+        ));
+    }
+    let f = File::open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manifest handle is not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    f.take((MAX_MANIFEST_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_MANIFEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Hash a regular artifact file relative to `dir`, refusing unsafe paths, symlinks on
+/// any path segment, escapes outside `dir`, and non-regular files (directories/FIFOs/devices).
+pub fn hash_safe_file(dir: &Path, rel: &str) -> io::Result<[u8; 32]> {
+    if !safe_path(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe artifact path",
+        ));
+    }
+    let root = std::fs::canonicalize(dir)?;
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "release directory is not a directory",
+        ));
+    }
+    let segs: Vec<&str> = rel.split('/').collect();
+    let mut cur = root.clone();
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink in artifact path",
+            ));
+        }
+        let is_last = idx + 1 == segs.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "artifact path is not a regular file",
+                ));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "intermediate artifact path segment is not a directory",
+            ));
+        }
+    }
+    let canonical = std::fs::canonicalize(&cur)?;
+    if !canonical.starts_with(&root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "artifact path escapes release directory",
+        ));
+    }
+    let mut f = File::open(&cur)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened artifact handle is not a regular file",
+        ));
+    }
+    let mut h = Hasher::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish())
+}
+
 impl Report {
-    /// Every listed artifact is present with the listed digest and nothing is unlisted.
+    /// At least one listed artifact verified, every listed artifact is present with the
+    /// listed digest, and nothing is unlisted.
     pub fn all_ok(&self) -> bool {
-        self.unlisted.is_empty() && self.results.iter().all(|(_, o)| *o == Outcome::Ok)
+        !self.results.is_empty()
+            && self.unlisted.is_empty()
+            && self.results.iter().all(|(_, o)| *o == Outcome::Ok)
     }
 }
 
 /// Compare a manifest with computed digests of the files actually present.
 pub fn verify(entries: &[Entry], present: &BTreeMap<String, [u8; 32]>) -> Report {
+    let listed: BTreeSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let results = entries
         .iter()
         .map(|e| {
             let outcome = match present.get(&e.path) {
                 None => Outcome::Missing,
-                Some(d) if *d == e.sha256 => Outcome::Ok,
+                Some(d) if ct_eq(d, &e.sha256) => Outcome::Ok,
                 Some(d) => Outcome::Mismatch { actual: *d },
             };
             (e.path.clone(), outcome)
@@ -176,7 +324,7 @@ pub fn verify(entries: &[Entry], present: &BTreeMap<String, [u8; 32]>) -> Report
         .collect();
     let unlisted = present
         .keys()
-        .filter(|p| !entries.iter().any(|e| &e.path == *p))
+        .filter(|p| !listed.contains(p.as_str()))
         .cloned()
         .collect();
     Report { results, unlisted }
